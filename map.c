@@ -176,8 +176,12 @@ int put(Hashmap* m, char* key, char* value) {
         bucket* b = m->buckets + bi;
         if (b->n_entries + 1 < LOAD_FACTOR) {
             char* k = malloc_and_get(key);
+            if(!k) return -1;
             char* v = malloc_and_get(value);
-            if(!k || !v) return -1;
+            if (!v) {
+                free(k);
+                return 01;
+            }
             struct node* new = initialise_node(hashcode, k, v);
             if (!new) return -1;
             append_node(b, new);
