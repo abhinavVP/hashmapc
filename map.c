@@ -1,29 +1,30 @@
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <stdint.h>
 
-#define MAX_BUCKET_LENGTH 8
-#define NO_OF_BUCKETS 8
 #define LOAD_FACTOR 6.5
 
-typedef struct {
+struct node {
+    uint64_t hashcode;
     char* key;
     char* value;
-} kvpair;
-
-struct bucket {
-    int hashcodes[MAX_BUCKET_LENGTH];
-    uint n_entries;
-    kvpair pairs[MAX_BUCKET_LENGTH];
+    struct node* next;
+    struct node* prev;
 };
+
+typedef struct {
+    uint n_entries;
+    struct node* nodes_head;
+    struct node* nodes_tail;
+}bucket;
 
 typedef struct {
     uint64_t hash_seed;
     uint_fast32_t length;
     uint8_t log_num_buckets;
-    struct bucket* buckets;
+    bucket* buckets;
 } map_header;
 
 typedef map_header Hashmap;
@@ -42,10 +43,13 @@ Hashmap* make() {
     map_header* m = malloc(sizeof(Hashmap));
     if (m == NULL) return NULL;
     
-    m->buckets = malloc(sizeof(struct bucket));
+    m->buckets = malloc(sizeof(bucket));
     if (m->buckets == NULL) return NULL;
 
     m->buckets[0].n_entries = 0;
+    m->buckets[0].nodes_head = NULL;
+    m->buckets[0].nodes_tail = NULL;
+    
     m->hash_seed = 0;
     m->length = 0;
     m->log_num_buckets = 0;
@@ -61,96 +65,174 @@ char* malloc_and_get(char* str) {
     return m_str;
 }
 
-void init_new_buckets(map_header* m, int old, int new) {
-    for (int i=old; i<new; i++) {
+void init_new_buckets(Hashmap* m, int oldnb, int newnb) {
+    for (int i = oldnb; i < newnb; i++) {
+        m->buckets[i].nodes_head = NULL;
+        m->buckets[i].nodes_tail = NULL;
         m->buckets[i].n_entries = 0;
     }
 }
 
-int resize(map_header* m) {
-    int old_nb = 1 << m->log_num_buckets;
-    int new_nb = 1 << ++(m->log_num_buckets);
-    m->buckets = reallocarray(m->buckets, new_nb, sizeof(struct bucket));
-    if (m->buckets == NULL) return -1;
-    init_new_buckets(m, old_nb, new_nb);
+struct node* find_node(bucket b, uint64_t hashcode) {
+    struct node* curr = b.nodes_head;
+
+    while (curr != NULL) {
+        if (curr->hashcode == hashcode) break;
+        curr = curr->next;
+    }
+
+    return curr;
+}
+
+struct node* initialise_node(uint64_t h, char* k, char* v) {
+    struct node* new = malloc(sizeof(struct node));
+    if (!new) return NULL;
     
-    for (int b=0; b<new_nb; b++) {
-        for (int h=0; h<m->buckets[b].n_entries; h++) {
-            int new_b = m->buckets[b].hashcodes[h] % new_nb;
-            if (new_b != b) {
-                struct bucket bkt = m->buckets[new_b];
-                bkt.hashcodes[bkt.n_entries] = m->buckets[b].hashcodes[h];
-                // TODO: CONVERT THE HASHCODE AND KVPAIR ARRAYS INTO A SINGLE LINKEDLIST
+    new->hashcode = h;
+    new->key = k;
+    new->value = v;
+    new->next = NULL;
+    new->prev = NULL;
+    
+    return new;
+}
+
+void append_node(bucket* b, struct node* node) {
+    node->prev = b->nodes_tail;
+    node->next = NULL;
+
+    if (b->n_entries == 0) {
+        b->nodes_head = node;
+    } else {
+        b->nodes_tail->next = node;
+    }
+
+    b->nodes_tail = node;
+    b->n_entries++;
+}
+
+// only call this if there are more than one node in the bucket
+void remove_node_from_bucket(bucket* b, struct node* node) {
+    if (node->prev) node->prev->next = node->next;
+    else b->nodes_head = node->next;
+
+    if (node->next) node->next->prev = node->prev;
+    else b->nodes_tail = node->prev;
+
+    b->n_entries--;
+
+    node->prev = NULL;
+    node->next = NULL;
+}
+
+
+int resize_and_reassign(map_header* m){
+    int oldnb = 1 << m->log_num_buckets;
+    int newnb = 1 << (m->log_num_buckets+1);
+
+    bucket* tmp = reallocarray(m->buckets, newnb, sizeof(bucket));
+    if (!tmp) return -1;
+    m->buckets = tmp;
+    m->log_num_buckets++;
+    
+    init_new_buckets(m, oldnb, newnb);
+    
+    for (int bi=0; bi<oldnb; bi++) {
+        struct node* curr = m->buckets[bi].nodes_head;
+
+        while (curr) {
+            struct node* next = curr->next;
+        
+            uint64_t h = curr->hashcode;
+            int new_bi = h % newnb;
+        
+            if (new_bi != bi) {
+                remove_node_from_bucket(&(m->buckets[bi]), curr);
+                append_node(&(m->buckets[new_bi]), curr);
             }
+        
+            curr = next;
         }
     }
+    
+    return 0;
 }
 
 int put(Hashmap* m, char* key, char* value) {
-    int hashcode = hash(key, m->hash_seed);
+    uint64_t hashcode = hash(key, m->hash_seed);
     int nb = 1 << m->log_num_buckets;
-    int bucket_i = hashcode % nb;
+    int bi = hashcode % nb;
 
-    if (m->buckets->n_entries == MAX_BUCKET_LENGTH) return -2; // impl buckets grow
-    
-    int i=0;
-    while (i < m->buckets[bucket_i].n_entries) {
-        if (m->buckets[bucket_i].hashcodes[i] == hashcode) break;
-        i++;
-    }
+    struct node* node = find_node(m->buckets[bi], hashcode);
 
-    // printf("put : i = %d; n_entries = %d; key = %s\n", i, m->buckets->n_entries, key);
-    
-    if (i < m->buckets[bucket_i].n_entries) {
+    if (node != NULL) {
         char* v = malloc_and_get(value);
         if (v == NULL) return -1;
-        m->buckets[bucket_i].pairs[i].value = v;
+    
+        free(node->value);
+        node->value = v;
         return 0;
     } else {
-        char* v = malloc_and_get(value);
-        char* k = malloc_and_get(key);
-        if (k == NULL || v == NULL) return -1;
-        m->buckets[bucket_i].hashcodes[i] = hashcode;
-        m->buckets[bucket_i].pairs[i].key = k;
-        m->buckets[bucket_i].pairs[i].value = v;
-        m->buckets[bucket_i].n_entries++;
-        m->length++;
-        return 0;
-    }    
+        bucket* b = m->buckets + bi;
+        if (b->n_entries + 1 < LOAD_FACTOR) {
+            char* k = malloc_and_get(key);
+            char* v = malloc_and_get(value);
+            if(!k || !v) return -1;
+            struct node* new = initialise_node(hashcode, k, v);
+            if (!new) return -1;
+            append_node(b, new);
+            return 0;
+        } else {
+            // resize buckets
+            if(resize_and_reassign(m) < 0) return -1;
+            return put(m, key, value);
+        }     
+    }
 }
 
 char* get(Hashmap* m, char* key) {
     int hashcode = hash(key, m->hash_seed);
-    int n_buckets = 1 << m->log_num_buckets;
-    int bucket_i = hashcode % n_buckets;
+    int nb = 1 << m->log_num_buckets;
+    int bi = hashcode % nb;
+   
+    bucket b = m->buckets[bi];
 
-    int i=0;
-    while (i < m->buckets[bucket_i].n_entries) {
-        if (m->buckets[bucket_i].hashcodes[i] == hashcode) break;
-        i++;
-    }
-
-    // printf("get : i = %d; n_entries = %d; key = %s\n", i, m->buckets->n_entries, key);
-
-    if (i >= m->buckets[bucket_i].n_entries) return NULL;
-    else return m->buckets[bucket_i].pairs[i].value;
+    struct node* node = find_node(b, hashcode);
+    if (!node) return NULL;
+    return node->value;
 }
 
-void free_buckets(struct bucket* buckets, int cap) {
-    if (buckets == NULL) return;
+void free_bucket(bucket* bucket) {
+    struct node* curr = bucket->nodes_head;
 
-    for (uint i = 0; i < cap; i++) {
-        for (uint j = 0; j < buckets[i].n_entries; j++) {
-            free(buckets[i].pairs[j].key);
-            free(buckets[i].pairs[j].value);
-        }
+    while (curr != NULL) {
+        struct node* next = curr->next;
+
+        free(curr->key);
+        free(curr->value);
+        free(curr);
+
+        curr = next;
     }
 
-    free(buckets);
+    bucket->nodes_head = NULL;
+    bucket->nodes_tail = NULL;
+    bucket->n_entries = 0;
+}
+
+void free_buckets(Hashmap* m) {
+    int n = 1 << m->log_num_buckets;
+    
+    for (int i = 0; i < n; i++) {
+        free_bucket(&m->buckets[i]);
+    }
+
+    free(m->buckets);
+    m->buckets = NULL;
 }
 
 void close(Hashmap* m) {
-    free_buckets(m->buckets, 1 << m->log_num_buckets);
+    free_buckets(m);
     free(m);
 }
 
@@ -166,15 +248,17 @@ int main () {
     put(m, "hello", "world");
     put(m, "goat", "me");
     put(m, "cr7", "siuu");
+    put(m, "bar", "bar");
+    put(m, "messi", "10");
+    printf("no of buckets : %d\n", 1 << m->log_num_buckets);
+    put(m, "son", "goku");
+    printf("no of buckets : %d\n", 1 << m->log_num_buckets);
+
     
     print(m, "foo");
     print(m, "hello");
     print(m, "goat");
     print(m, "cr7");
-    print(m, "404");
-
-    put(m, "goat", "abhi");
-    print(m, "goat");
     
     close(m);
     
